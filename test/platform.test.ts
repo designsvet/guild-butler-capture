@@ -1,9 +1,21 @@
 import { describe, expect, it } from "vitest";
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  closeSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   appleScriptQuote,
@@ -98,6 +110,79 @@ describe("macOS admin install script builder", () => {
     expect(isUserCancelled("Error: user canceled")).toBe(true);
     expect(isUserCancelled("dseditgroup: Operation failed with error eDSPermissionError")).toBe(false);
     expect(isUserCancelled("sh: /nonexistent/install-bpf-helper.sh: No such file or directory")).toBe(false);
+  });
+});
+
+/**
+ * fix-bpf.sh against stand-in devices: the real script text with /dev/bpf
+ * pointed at a temp dir of FIFOs. A FIFO accepts a non-blocking writer only
+ * while someone holds it open for reading, so a writer getting in proves the
+ * script opened that "device" — which `head -c 0` on macOS never did.
+ */
+describe.skipIf(process.platform === "win32")("macOS bpf boot script", () => {
+  const scriptPath = fileURLToPath(new URL("../resources/mac/fix-bpf.sh", import.meta.url));
+
+  /** A writer's descriptor once the script has the FIFO open, null if the script ends first. */
+  const waitForReader = async (fifo: string, stillRunning: () => boolean): Promise<number | null> => {
+    while (stillRunning()) {
+      try {
+        return openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENXIO") {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    }
+    return null;
+  };
+
+  it("opens bpf0 to bpf7 itself, gets past one it cannot open, then relaxes them all", async () => {
+    const root = mkdtempSync(join(tmpdir(), "gbc-fix-bpf-"));
+    const missing = 3;
+    const present = [0, 1, 2, 4, 5, 6, 7];
+    const device = (n: number): string => join(root, `bpf${n}`);
+    // macOS's own head, on every platform the suite runs on: refuses a zero count, opens nothing.
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "head"), "#!/bin/sh\necho 'head: illegal byte count -- 0' >&2\nexit 1\n", { mode: 0o755 });
+    for (const n of present) {
+      execFileSync("mkfifo", ["-m", "600", device(n)]);
+    }
+    const script = readFileSync(scriptPath, "utf8").replaceAll("/dev/bpf", join(root, "bpf"));
+    const child = spawn("/bin/sh", ["-c", script], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+      stdio: "ignore",
+    });
+    let running = true;
+    const exited = new Promise<number | null>((resolve) => {
+      child.on("exit", (code) => {
+        running = false;
+        resolve(code);
+      });
+    });
+    // Held open to the end, so a slow reader can never wake up to a writer already gone.
+    const writers: number[] = [];
+    try {
+      const opened: number[] = [];
+      for (const n of present) {
+        const writer = await waitForReader(device(n), () => running);
+        if (writer != null) {
+          writers.push(writer);
+          opened.push(n);
+        }
+      }
+      expect(opened).toEqual(present);
+      expect(await exited).toBe(0);
+      expect(existsSync(device(missing))).toBe(false);
+      for (const n of present) {
+        expect(statSync(device(n)).mode & 0o777).toBe(0o660);
+      }
+    } finally {
+      child.kill("SIGKILL");
+      writers.forEach((fd) => closeSync(fd));
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

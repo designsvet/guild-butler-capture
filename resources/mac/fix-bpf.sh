@@ -10,13 +10,17 @@
 
 GROUP="access_bpf"
 
-# Force a handful of bpf devices to exist before relaxing them: macOS clones
-# the next device on open, and a freshly booted machine may only show bpf0.
+# Force a handful of bpf devices to exist before relaxing them: macOS makes the
+# next device when the last one is opened, and a freshly booted machine only
+# shows the first few.
 FORCE_DEVICES=8
 n=0
 while [ "$n" -lt "$FORCE_DEVICES" ]; do
-  # Opening the device is enough to materialise it; failure (busy) is fine.
-  head -c 0 "/dev/bpf$n" >/dev/null 2>&1
+  # Opening the device is enough to materialise the next; failure (busy) is
+  # fine. The shell does the opening: macOS's own `head -c 0` refuses the zero
+  # and exits before it opens anything. The ( ) matter — a failed redirect on
+  # `:` ends a POSIX shell, and here it may only end the subshell.
+  ( : <"/dev/bpf$n" ) 2>/dev/null
   n=$((n + 1))
 done
 
